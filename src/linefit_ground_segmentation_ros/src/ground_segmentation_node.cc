@@ -189,23 +189,20 @@ void SegmentationNode::scanCallback(
     try {
       tf_stamped = tf_buffer_->lookupTransform(
           gravity_aligned_frame_, msg->header.frame_id, msg->header.stamp);
-      // Remove translation part.
-      tf_stamped.transform.translation.x = 0;
-      tf_stamped.transform.translation.y = 0;
-      tf_stamped.transform.translation.z = 0;
-      Eigen::Affine3d tf;
-      tf.translate(Eigen::Vector3d(0, 0, 0));
+      // Align axes while keeping the origin at the LiDAR: the ground fitter
+      // expects ground z to be -sensor_height.
+      Eigen::Affine3d tf = Eigen::Affine3d::Identity();
       tf.rotate(Eigen::Quaterniond(
           tf_stamped.transform.rotation.w, tf_stamped.transform.rotation.x,
           tf_stamped.transform.rotation.y, tf_stamped.transform.rotation.z));
-      // tf::transformMsgToEigen(tf_stamped.transform, tf);
       pcl::transformPointCloud(cloud, cloud_transformed, tf);
       is_original_pc = false;
     } catch (tf2::TransformException &ex) {
       RCLCPP_WARN(this->get_logger(),
                   "Failed to transform point cloud into "
-                  "gravity frame: %s",
+                  "gravity frame; skipping scan: %s",
                   ex.what());
+      return;
     }
   }
 

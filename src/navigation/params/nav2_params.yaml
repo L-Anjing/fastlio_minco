@@ -27,7 +27,7 @@ global_costmap:
   global_costmap:
     ros__parameters:
       # 与 10 Hz 路径安全检查同步，动态障碍进入通行走廊后最多约 0.2 s 被看到。
-      update_frequency: 10.0
+      update_frequency: 20.0
       # 与内部更新和路径安全检查同频，避免 RViz 看见的是最多 1 秒前的动态层。
       publish_frequency: 10.0
       global_frame: map
@@ -89,7 +89,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 5.0
-        inflation_radius: 0.65
+        inflation_radius: 0.3
       always_send_full_costmap: True
 
 planner_server:

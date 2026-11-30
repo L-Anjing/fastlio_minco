@@ -4,10 +4,10 @@ pcd_to_occupancy_map:
     resolution: 0.05
     # 相对每个栅格局部行驶表面的障碍高度范围。这样高平台、坡面和台阶踏面
     # 不会因绝对 z 较高而被误判为障碍。
-    z_min: 0.07
+    z_min: 0.15
     z_max: 1.5
     # 一个栅格里至少这么多点才算占据
-    min_points_per_cell: 1
+    min_points_per_cell: 2
     # true: 没观测过的格子标 unknown(-1，灰色)，不当作可通行
     # false: 边界框内一律当空闲(0，白色)
     mark_unknown: true

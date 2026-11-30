@@ -14,7 +14,7 @@ if [ "${USE_SIM_TIME:-0}" -eq 1 ]; then SIM_TIME=true; else SIM_TIME=false; fi
 # 需要跨机通信时：ROS_LOCALHOST_ONLY=0 ./launch_gnome_chain.sh
 ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
 
-for required in "$ROS_SETUP" "$FASTLIO_SETUP" "$NAV2_PARAMS"; do
+for required in "$ROS_SETUP" "$FASTLIO_SETUP"; do
   if [[ ! -f "$required" ]]; then
     echo "missing required file: $required" >&2
     exit 1
