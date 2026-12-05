@@ -71,8 +71,8 @@ void GroundSegmentation::getLines(std::list<PointLine> *lines) {
   std::vector<std::thread> thread_vec(params_.n_threads);
   unsigned int i;
   for (i = 0; i < params_.n_threads; ++i) {
-    const unsigned int start_index = params_.n_segments / params_.n_threads * i;
-    const unsigned int end_index = params_.n_segments / params_.n_threads * (i+1);
+    const unsigned int start_index = params_.n_segments * i / params_.n_threads;
+    const unsigned int end_index = params_.n_segments * (i+1) / params_.n_threads;
     thread_vec[i] = std::thread(&GroundSegmentation::lineFitThread, this,
                                 start_index, end_index, lines, &line_mutex);
   }
@@ -144,8 +144,8 @@ void GroundSegmentation::assignCluster(std::vector<int>* segmentation) {
   std::vector<std::thread> thread_vec(params_.n_threads);
   const size_t cloud_size = segmentation->size();
   for (unsigned int i = 0; i < params_.n_threads; ++i) {
-    const unsigned int start_index = cloud_size / params_.n_threads * i;
-    const unsigned int end_index = cloud_size / params_.n_threads * (i+1);
+    const unsigned int start_index = cloud_size * i / params_.n_threads;
+    const unsigned int end_index = cloud_size * (i+1) / params_.n_threads;
     thread_vec[i] = std::thread(&GroundSegmentation::assignClusterThread, this,
                                 start_index, end_index, segmentation);
   }
@@ -159,9 +159,9 @@ void GroundSegmentation::assignClusterThread(const unsigned int &start_index,
                                              std::vector<int> *segmentation) {
   const double segment_step = 2*M_PI/params_.n_segments;
   for (unsigned int i = start_index; i < end_index; ++i) {
-    Bin::MinZPoint point_2d = segment_coordinates_[i];
     const int segment_index = bin_index_[i].first;
     if (segment_index >= 0) {
+      Bin::MinZPoint point_2d = segment_coordinates_[i];
       double dist = segments_[segment_index].verticalDistanceToLine(point_2d.d, point_2d.z);
       // Search neighboring segments.
       int steps = 1;
@@ -239,6 +239,11 @@ void GroundSegmentation::insertionThread(const PointCloud& cloud,
   const double bin_step = sqrt(params_.r_max_square) / params_.n_bins;
   for (unsigned int i = start_index; i < end_index; ++i) {
     pcl::PointXYZ point(cloud[i]);
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(point.z)) {
+      bin_index_[i] = std::make_pair(-1, -1);
+      continue;
+    }
     const double range_square = point.x * point.x + point.y * point.y;
     const double range = sqrt(range_square);
     if (range_square < params_.r_max_square) {

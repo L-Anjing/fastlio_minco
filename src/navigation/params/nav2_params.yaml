@@ -38,7 +38,7 @@ global_costmap:
       height: 30
       # TerrainMincoPlanner 在二维栅格上规划中心线。使用矩形安全包络的外接圆，
       # 让碰撞代价不再随机器人实际朝向变化；RViz 车体外观不由此参数控制。
-      # TODO: 换机修改机器人外接圆半径
+      # TODO: 车体尺寸变化时调整 robot_radius，并同步核对 TerrainMinco.flat_clearance_radius。
       robot_radius: 0.566
       resolution: 0.05
       track_unknown_space: true
@@ -66,7 +66,8 @@ global_costmap:
           obstacle_max_range: 10.0
           raytrace_min_range: 0.0
           raytrace_max_range: 12.0
-          # 与分割端一致，再做一次 8cm 贴地噪声保护。
+          # TODO: 成组核对 min_obstacle_height/max_obstacle_height，与 LineFit 障碍高度范围匹配。
+          # 高度为 map 系 z，当前平地地面 z=0 时与离地高度比较。
           min_obstacle_height: 0.08
           max_obstacle_height: 1.6
           # 不在 ObservationBuffer 中叠加历史帧；动态稳定性由连续雷达帧提供，
@@ -81,6 +82,7 @@ global_costmap:
           clearing: true
           raytrace_min_range: 0.0
           raytrace_max_range: 12.0
+          # 范围应包含 map 系地面回波。
           min_obstacle_height: -1.0
           max_obstacle_height: 2.0
           observation_persistence: 0.0
@@ -102,6 +104,7 @@ planner_server:
       occupied_cost_threshold: 253
       # 平地：0.8 x 0.8 m 安全 footprint 的外接圆；只从 cost=254 的真实致命格
       # 构造一次硬净空，costmap 原 inflation 仅作为 A* 软偏好，避免重复膨胀。
+      # TODO: 车体/支架水平包络改变时与 global_costmap 的 robot_radius 同步核对。
       flat_clearance_radius: 0.5656854249
       # 坡道/台阶：沿 /terrain/direction 对齐的 0.8 m 方形包络。
       terrain_half_length: 0.40

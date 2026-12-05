@@ -34,7 +34,7 @@ public:
   std::string self_filter_frame_{"base_link"};
   Eigen::Vector3d self_filter_min_{-0.35, -0.35, 0.0};
   Eigen::Vector3d self_filter_max_{0.35, 0.35, 1.4};
-  // 只把地面以上这个高度带内的非地面点当作障碍物（z=0 为地面，单位 m）。
+  // 平地中按这个车体系高度带输出障碍物（z=0 为地面，单位 m）。
   double obstacle_min_height_{0.0};
   double obstacle_max_height_{1.0};
   bool restamp_output_{true};
@@ -43,7 +43,7 @@ public:
 SegmentationNode::SegmentationNode(const rclcpp::NodeOptions &node_options)
     : Node("ground_segmentation", node_options) {
   gravity_aligned_frame_ =
-      this->declare_parameter("gravity_aligned_frame", "gravity_aligned");
+      this->declare_parameter("gravity_aligned_frame", "base_link");
 
   params_.visualize = this->declare_parameter("visualize", params_.visualize);
   params_.n_bins = this->declare_parameter("n_bins", params_.n_bins);
@@ -73,6 +73,13 @@ SegmentationNode::SegmentationNode(const rclcpp::NodeOptions &node_options)
       this->declare_parameter("self_filter.enabled", self_filter_enabled_);
   self_filter_frame_ =
       this->declare_parameter("self_filter.frame", self_filter_frame_);
+  if (!gravity_aligned_frame_.empty() &&
+      gravity_aligned_frame_ != self_filter_frame_) {
+    throw std::invalid_argument(
+        "Flat-ground segmentation requires gravity_aligned_frame to match "
+        "self_filter.frame (base_link), or be empty for an upright LiDAR; "
+        "base_link_hf is not an installation frame");
+  }
   const auto self_filter_min = this->declare_parameter<std::vector<double>>(
       "self_filter.box_min", {-0.35, -0.35, 0.0});
   const auto self_filter_max = this->declare_parameter<std::vector<double>>(
@@ -135,12 +142,10 @@ void SegmentationNode::scanCallback(
   filtered_cloud.reserve(cloud.size());
   point_heights.reserve(cloud.size());
 
-  // Transform points to base_link only for the vehicle-box test. Keep the
-  // published coordinates in the original LiDAR frame so downstream TF and
-  // message headers remain unchanged.
+  // One installation TF supplies both body coordinates and rotation-only
+  // LineFit coordinates. Static TF is valid at every input timestamp.
   Eigen::Affine3d base_from_cloud = Eigen::Affine3d::Identity();
-  bool have_base_transform = msg->header.frame_id == self_filter_frame_;
-  if (!have_base_transform) {
+  if (msg->header.frame_id != self_filter_frame_) {
     try {
       const auto tf_stamped = tf_buffer_->lookupTransform(
           self_filter_frame_, msg->header.frame_id, msg->header.stamp);
@@ -153,24 +158,23 @@ void SegmentationNode::scanCallback(
           tf_stamped.transform.rotation.x,
           tf_stamped.transform.rotation.y,
           tf_stamped.transform.rotation.z).normalized().toRotationMatrix();
-      have_base_transform = true;
     } catch (tf2::TransformException &ex) {
-      // Fail safe: keep all points as possible obstacles instead of deleting
-      // nearby environmental points with an invalid transform.
       RCLCPP_WARN_THROTTLE(
           this->get_logger(), *this->get_clock(), 5000,
-          "Self-filter skipped: cannot transform %s to %s: %s",
+          "Skipping scan: installation TF %s -> %s unavailable: %s",
           msg->header.frame_id.c_str(), self_filter_frame_.c_str(), ex.what());
+      return;
     }
   }
 
   for (const auto &point : cloud) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(point.z)) {
+      continue;
+    }
     const Eigen::Vector3d point_cloud(point.x, point.y, point.z);
-    const Eigen::Vector3d point_base = have_base_transform
-        ? base_from_cloud * point_cloud
-        : Eigen::Vector3d(
-            point.x, point.y, point.z + params_.sensor_height);
-    if (self_filter_enabled_ && have_base_transform &&
+    const Eigen::Vector3d point_base = base_from_cloud * point_cloud;
+    if (self_filter_enabled_ &&
         (point_base.array() >= self_filter_min_.array()).all() &&
         (point_base.array() <= self_filter_max_.array()).all()) {
       continue;
@@ -185,25 +189,11 @@ void SegmentationNode::scanCallback(
 
   bool is_original_pc = true;
   if (!gravity_aligned_frame_.empty()) {
-    geometry_msgs::msg::TransformStamped tf_stamped;
-    try {
-      tf_stamped = tf_buffer_->lookupTransform(
-          gravity_aligned_frame_, msg->header.frame_id, msg->header.stamp);
-      // Align axes while keeping the origin at the LiDAR: the ground fitter
-      // expects ground z to be -sensor_height.
-      Eigen::Affine3d tf = Eigen::Affine3d::Identity();
-      tf.rotate(Eigen::Quaterniond(
-          tf_stamped.transform.rotation.w, tf_stamped.transform.rotation.x,
-          tf_stamped.transform.rotation.y, tf_stamped.transform.rotation.z));
-      pcl::transformPointCloud(cloud, cloud_transformed, tf);
-      is_original_pc = false;
-    } catch (tf2::TransformException &ex) {
-      RCLCPP_WARN(this->get_logger(),
-                  "Failed to transform point cloud into "
-                  "gravity frame; skipping scan: %s",
-                  ex.what());
-      return;
-    }
+    // Keep the LiDAR origin, radial bins and ground z=-sensor_height.
+    Eigen::Affine3d aligned_from_cloud = Eigen::Affine3d::Identity();
+    aligned_from_cloud.linear() = base_from_cloud.linear();
+    pcl::transformPointCloud(cloud, cloud_transformed, aligned_from_cloud);
+    is_original_pc = false;
   }
 
   // Trick to avoid PC copy if we do not transform.
@@ -222,15 +212,15 @@ void SegmentationNode::scanCallback(
     if (range_square >= params_.r_max_square) {
       continue;
     }
-    if (labels[i] == 1) {
-      ground_cloud.push_back(cloud[i]);
-      continue;
-    }
-    // 车体系 z=0 为地面；仅输出指定高度带内的非地面点。
+    // Flat ground: base_link z=0 is the ground. A low obstacle may receive
+    // a Ground label when max_dist_to_line exceeds obstacle_min_height.
+    // Do not also send that obstacle into the clearing cloud.
     const double z_above_ground = point_heights[i];
     if (z_above_ground >= obstacle_min_height_ &&
         z_above_ground <= obstacle_max_height_) {
       obstacle_cloud.push_back(cloud[i]);
+    } else if (labels[i] == 1 && z_above_ground < obstacle_min_height_) {
+      ground_cloud.push_back(cloud[i]);
     }
   }
   auto ground_msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
@@ -252,6 +242,7 @@ void SegmentationNode::scanCallback(
   obstacle_pub_->publish(*obstacle_msg);
 }
 
+#ifndef GROUND_SEGMENTATION_NO_MAIN
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   rclcpp::NodeOptions options;
@@ -260,3 +251,4 @@ int main(int argc, char **argv) {
   rclcpp::shutdown();
   return 0;
 }
+#endif

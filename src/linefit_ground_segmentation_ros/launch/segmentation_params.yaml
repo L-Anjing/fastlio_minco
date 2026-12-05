@@ -8,10 +8,9 @@ ground_segmentation:
 
     max_dist_to_line: 0.1       # 点到地面拟合线的最大垂直距离，小于该值判为地面
 
-    sensor_height: 0.6154         # 雷达离地高度（米），必须与实际安装一致
-    # 点转换到 base_link 后，只输出离地 0.08~1.5m 的非地面点。
-    # 8cm 以下通常是地面拟合边界、稀疏扫描或轻微姿态误差造成的贴地误检；
-    # 真实箱体/墙面仍会有大量高于该阈值的点进入障碍层。
+    # TODO: 安装高度变化时同步实际离地高度；当前地面 z=0，与 FAST-LIO 的 T.z 一致。
+    sensor_height: 0.6154
+    # TODO: 成组调整 obstacle_min_height/obstacle_max_height，并核对 Nav2 的障碍高度范围。
     obstacle_min_height: 0.15
     obstacle_max_height: 1.5
 
@@ -20,6 +19,7 @@ ground_segmentation:
     self_filter:
       enabled: true
       frame: "base_link"
+      # TODO: 车体尺寸变化时调整 box_min/box_max，并同步核对 FAST-LIO 的车体系包围盒。
       box_min: [-0.7, -0.7, -0.1]
       box_max: [0.7, 0.7, 1.4]
     min_slope: -0.4             # 判定为地面线的最小坡度
@@ -30,7 +30,8 @@ ground_segmentation:
     max_start_height: 0.5       # 起一条新地面线时，与估计地面高度允许的最大差
     line_search_angle: 0.8      # 在角度方向上搜索地面线的范围（弧度）
 
-    gravity_aligned_frame: "base_link"   # 留空：直接在原始 livox_frame 内分割
+    # 倒装保持 base_link，复用静态安装旋转；不使用 base_link_hf。
+    gravity_aligned_frame: "base_link"
 
     # 原始 Livox 点用于分割和车体滤波；发布给 costmap 时改用当前 ROS 时间，防止
     # 雷达硬件时间与动态 TF 缓存错位导致整帧障碍被 message filter 丢弃。

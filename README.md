@@ -66,10 +66,7 @@ rosdep install -r --from-paths src --ignore-src --rosdistro humble -y
 
 #### 1.2 配置文件参数修改
 
-* 雷达IP修改：[`lidar_configs:ip`](src/livox_ros_driver2/config/MID360_config.json)
-* 雷达安装位置：[`robot_extrinsic`](src/fast_lio/config/mapping/mid360.yaml)
-* 实时点云分割参数：`self_filter` / `obstacle_*_height` / `sensor_height` - [`segmentation_params.yaml`](src/linefit_ground_segmentation_ros/launch/segmentation_params.yaml)
-* 规划采用外接圆半径：`robot_radius` - [`nav2_params.yaml`](src/navigation/params/nav2_params.yaml)
+按下方[配置入口](#配置入口)中的文件路径修改参数。按“雷达安装外参”和“机器人本体尺寸与障碍范围”两类同步检查；相关参数旁已标注 `TODO`。
 
 #### 1.3 Build
 
@@ -121,13 +118,26 @@ cd fastlio_minco
 
 ## ⚙️ 配置入口
 
-| 想调整 | 配置文件 |
+按以下两类调整，参数旁用 `TODO` 标识。路径相对工作空间根目录；修改后重新编译并重启节点。
+
+### 雷达安装外参
+
+| 配置文件路径 | 需同步修改的参数 |
 | --- | --- |
-| FAST-LIO 话题、雷达外参、滤波参数 | [`mid360.yaml`](src/fast_lio/config/mapping/mid360.yaml) |
-| 重定位、PCD 地图及地形识别 | [`relocalization.yaml`](src/fast_lio/config/reloc/relocalization.yaml) |
-| Nav2 costmap + TerrainMinco 规划器与实时性参数 | [`nav2_params.yaml`](src/navigation/params/nav2_params.yaml) |
-| 地面分割、障碍高度和车体包围盒 | [`segmentation_params.yaml`](src/linefit_ground_segmentation_ros/launch/segmentation_params.yaml) |
-| MID-360 IP 与设备网络参数 | [`MID360_config.json`](src/livox_ros_driver2/config/MID360_config.json) |
+| [`src/fast_lio/config/mapping/mid360.yaml`](src/fast_lio/config/mapping/mid360.yaml) | `robot_extrinsic`：安装旋转 `lidar_to_robot_R`、安装位置 `lidar_to_robot_T`。 |
+| [`src/linefit_ground_segmentation_ros/launch/segmentation_params.yaml`](src/linefit_ground_segmentation_ros/launch/segmentation_params.yaml) | `sensor_height`：同步实际离地高度；当前地面为 `base_link.z=0`，与外参 T.z 一致。 |
+
+倒装时 `gravity_aligned_frame` 保持 `base_link`，同一 MID-360 的内部 `sensor_extrinsic` 不随安装位置修改。
+
+### 机器人本体尺寸与障碍范围
+
+| 配置文件路径 | 需同步核对的参数 |
+| --- | --- |
+| [`src/fast_lio/config/mapping/mid360.yaml`](src/fast_lio/config/mapping/mid360.yaml) | `self_filter.box_min / box_max`：车体过滤包围盒。 |
+| [`src/linefit_ground_segmentation_ros/launch/segmentation_params.yaml`](src/linefit_ground_segmentation_ros/launch/segmentation_params.yaml) | `self_filter.box_min / box_max`：同步车体包围盒；`obstacle_min_height / obstacle_max_height`：障碍高度范围。 |
+| [`src/navigation/params/nav2_params.yaml`](src/navigation/params/nav2_params.yaml) | `global_costmap` 的 `robot_radius`、`TerrainMinco.flat_clearance_radius`：车体水平包络；`obstacle_layer.obstacle_mark` 的 `min_obstacle_height / max_obstacle_height`：与分割高度范围匹配。 |
+
+车体包围盒使用 `base_link` 坐标，不随雷达位置平移或翻转。Nav2 高度使用 `map` 坐标，当前平地地面 z=0 时与离地高度比较。
 
 ---
 
