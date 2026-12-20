@@ -1,3 +1,4 @@
+#include "topology.hpp"
 #include <navigation/terrain_core/path_planner/search/spatial_grid_astar.hpp>
 
 #include <algorithm>
@@ -125,6 +126,15 @@ SpatialGridAstar::Result SpatialGridAstar::search(
         return result;
     }
 
+    const auto& topo = terrain_constraints.topology;
+    std::vector<TopologyRules::Connection> links;
+    if (topo) {
+        if (!topo->reachable(start, goal)) {
+            result.error = "no directed connection between these regions";
+            return result;
+        }
+        links = topo->connections(cost_map, start, goal, occupied_threshold, min_terrain_alignment_cosine);
+    }
     const int width = cost_map.geometry.width();
     const size_t cell_count = static_cast<size_t>(width)
         * static_cast<size_t>(cost_map.geometry.height());
@@ -149,7 +159,7 @@ SpatialGridAstar::Result SpatialGridAstar::search(
                 }
             }
             std::reverse(result.route.raw_path.begin(), result.route.raw_path.end());
-            if (!extract_passages(
+            if (!topo && !extract_passages(
                     result.route, direction_map, terrain_constraints,
                     min_terrain_alignment_cosine, result.error
                 )) {
@@ -164,16 +174,23 @@ SpatialGridAstar::Result SpatialGridAstar::search(
         }
         ++result.route.expansions;
 
-        for (const Eigen::Vector2i& delta : NEIGHBORS) {
+        for (size_t k = 0; k < NEIGHBORS.size() + links.size(); ++k) {
+            const auto* link = k < NEIGHBORS.size() ? nullptr : &links[k - NEIGHBORS.size()];
+            if (link && link->from != current.cell) continue;
+            const Eigen::Vector2i delta = link ? Eigen::Vector2i(link->to - current.cell) : NEIGHBORS[k];
             const Eigen::Vector2i next = current.cell + delta;
             if (!grid_cell_traversable(cost_map, next, occupied_threshold)
                 || !grid_edge_avoids_corner_cutting(
                     cost_map, current.cell, next, occupied_threshold
-                ) || !directed_terrain_edge_allowed(
+                ) || (!topo && !directed_terrain_edge_allowed(
                     direction_map, terrain_constraints,
                     current.cell, next, min_terrain_alignment_cosine
-                )) {
+                ))) {
                 continue;
+            }
+            if (topo && !link) {
+                const auto region = topo->region[topo->index(current.cell)];
+                if (!region || region != topo->region[topo->index(next)]) continue;
             }
             const double length = delta.cast<double>().norm()
                 * cost_map.geometry.resolution();
@@ -181,7 +198,7 @@ SpatialGridAstar::Result SpatialGridAstar::search(
                 cost_map.raw_cost_at_cell(current.cell),
                 cost_map.raw_cost_at_cell(next)
             )) / static_cast<double>(occupied_threshold);
-            const double candidate = current.g + length
+            const double candidate = current.g + (link ? link->penalty : 0.) + length
                 * (1.0 + params_.obstacle_weight * normalized_cost);
             const size_t next_index = index_of(next, width);
             if (candidate + 1e-12 >= g_score[next_index]) continue;

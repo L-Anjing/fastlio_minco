@@ -34,6 +34,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 
 add_library(navigation_terrain_minco_planner SHARED
   src/terrain_minco_planner.cpp
+  src/topology.cpp
   src/terrain_core/common/environment/nav_map.cpp
   src/terrain_core/common/trajectory/minco_trajectory.cpp
   src/terrain_core/path_planner/numerics/banded_system.cpp
@@ -55,6 +56,7 @@ ament_target_dependencies(navigation_terrain_minco_planner
   nav2_costmap_2d
   nav2_util
   nav_msgs
+  pcd_to_occupancy_map
   pluginlib
   rclcpp
   rclcpp_lifecycle
@@ -67,6 +69,13 @@ target_link_libraries(navigation_terrain_minco_planner
 pluginlib_export_plugin_description_file(
   nav2_core terrain_minco_planner_plugin.xml)
 
+add_executable(static_terrain_planner src/static_terrain_planner.cpp)
+target_link_libraries(static_terrain_planner navigation_terrain_minco_planner)
+target_include_directories(static_terrain_planner PRIVATE include)
+ament_environment_hooks("${CMAKE_CURRENT_SOURCE_DIR}/scripts/nav2_runtime.sh")
+install(PROGRAMS scripts/static_pose.py scripts/footprint_marker.py DESTINATION lib/${PROJECT_NAME})
+install(TARGETS static_terrain_planner DESTINATION lib/${PROJECT_NAME})
+
 install(TARGETS navigation_terrain_minco_planner
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
@@ -76,6 +85,9 @@ install(DIRECTORY LICENSES
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_topology test/test_topology.cpp)
+  target_include_directories(test_topology PRIVATE src include)
+  target_link_libraries(test_topology navigation_terrain_minco_planner)
   ament_add_gtest(test_clearance_oracle test/test_clearance_oracle.cpp)
   target_include_directories(test_clearance_oracle PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -4,3 +4,7 @@ uint64 publish_seq
 bool replanned
 float32 path_start_s
 string reason
+uint8 VALID=1
+uint8 REPLANNING=2
+uint8 BLOCKED=3
+uint8 status

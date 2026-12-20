@@ -146,7 +146,9 @@ struct PerformanceState {
     bool high_performance = false;
 };
 
+struct TopologyRules;
 struct TerrainTraversalConstraints {
+    std::shared_ptr<const TopologyRules> topology;
     TerrainRuleTable rules{};
     std::array<SelectedTerrainModes, DIRECTIONAL_TERRAIN_COUNT> selected_modes{};
     std::shared_ptr<const CostMap> blocked_cost_layer;

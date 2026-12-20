@@ -1094,7 +1094,11 @@ MincoOptimizer::Result MincoOptimizer::optimize(
     }
 
     auto cost_fn = [&](const Eigen::VectorXd& x, Eigen::VectorXd& g) {
-        return evaluate(ws, x, g);
+        const double cost = evaluate(ws, x, g);
+        for (int i = 0; i < nw; ++i) {
+            if (seed_boundaries[i + 1].fixed) g.segment<DIM>(DIM * i).setZero();
+        }
+        return cost;
     };
 
     Eigen::VectorXd seed_vars;

@@ -2,6 +2,7 @@ devel/
 build/
 install/
 log/
+rosbag_home/
 
 src/fast_lio/PCD/
 

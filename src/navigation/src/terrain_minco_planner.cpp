@@ -10,12 +10,13 @@
 
 #include <nav2_core/exceptions.hpp>
 #include <nav2_costmap_2d/cost_values.hpp>
+#include <nav2_costmap_2d/footprint.hpp>
 #include <nav2_util/node_utils.hpp>
 #include <opencv2/imgproc.hpp>
 #include <pluginlib/class_list_macros.hpp>
 
 #include <navigation/terrain_core/path_planner/search/grid_utils.hpp>
-#include <navigation/clearance_oracle.hpp>
+#include <navigation/footprint_collision.hpp>
 
 namespace navigation
 {
@@ -41,26 +42,15 @@ bool identityOrientation(const geometry_msgs::msg::Quaternion & q)
          std::abs(q.z) < 1.0e-6 && std::abs(std::abs(q.w) - 1.0) < 1.0e-6;
 }
 
-std::optional<int8_t> sampleGrid(
-  const nav_msgs::msg::OccupancyGrid & grid, const Eigen::Vector2d & point)
+double poseYaw(const geometry_msgs::msg::Quaternion & q)
 {
-  if (!identityOrientation(grid.info.origin.orientation) || grid.info.resolution <= 0.0F) {
-    return std::nullopt;
+  // Heading of the projected body X axis, including roll/pitch on slopes.
+  const double x = q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z;
+  const double y = 2. * (q.w * q.z + q.x * q.y);
+  if (!std::isfinite(x) || !std::isfinite(y) || std::hypot(x, y) < 1e-9) {
+    throw nav2_core::PlannerException("Invalid pose orientation");
   }
-  const double gx = (point.x() - grid.info.origin.position.x) / grid.info.resolution;
-  const double gy = (point.y() - grid.info.origin.position.y) / grid.info.resolution;
-  const int x = static_cast<int>(std::floor(gx));
-  const int y = static_cast<int>(std::floor(gy));
-  if (x < 0 || y < 0 || x >= static_cast<int>(grid.info.width) ||
-    y >= static_cast<int>(grid.info.height))
-  {
-    return std::nullopt;
-  }
-  const size_t index = static_cast<size_t>(y) * grid.info.width + static_cast<size_t>(x);
-  if (index >= grid.data.size()) {
-    return std::nullopt;
-  }
-  return grid.data[index];
+  return std::atan2(y, x);
 }
 
 double pointDistanceSquared(const geometry_msgs::msg::PoseStamped & pose, const Eigen::Vector2d & p)
@@ -88,9 +78,12 @@ void TerrainMincoPlanner::configure(
   node_ = parent;
   name_ = std::move(name);
   costmap_ros_ = std::move(costmap_ros);
-  costmap_ = costmap_ros_->getCostmap();
+  if (costmap_ros_) {
+    costmap_ = costmap_ros_->getCostmap();
+    global_frame_ = costmap_ros_->getGlobalFrameID();
+  }
   const auto node = node_.lock();
-  if (!node || !costmap_) {
+  if (!node || (costmap_ros_ && !costmap_)) {
     throw nav2_core::PlannerException("TerrainMincoPlanner configure failed");
   }
 
@@ -98,9 +91,27 @@ void TerrainMincoPlanner::configure(
   unknown_traversal_cost_ = parameter(node, name_, "unknown_traversal_cost", 50);
   max_astar_expansions_ = parameter(node, name_, "max_astar_expansions", 1000000);
   minco_max_iterations_ = parameter(node, name_, "minco_max_iterations", 400);
-  flat_clearance_radius_ = parameter(node, name_, "flat_clearance_radius", 0.5656854249);
-  terrain_half_length_ = parameter(node, name_, "terrain_half_length", 0.4);
-  terrain_half_width_ = parameter(node, name_, "terrain_half_width", 0.4);
+  aligned_landing_radius_ = parameter(node, name_, "aligned_landing_radius", costmap_ ? 0.0 : 1.42);
+  std::vector<geometry_msgs::msg::Point> footprint;
+  if (costmap_ros_) {
+    footprint = costmap_ros_->getRobotFootprint();
+  } else {
+    const auto spec = parameter(node, name_, "footprint", std::string{});
+    if (!nav2_costmap_2d::makeFootprintFromString(spec, footprint)) {
+      throw nav2_core::PlannerException("Missing or invalid static footprint");
+    }
+  }
+  // Enclose the entire costmap polygon, including padding, about base_link.
+  terrain_half_length_ = terrain_half_width_ = 0.;
+  for (const auto & corner : footprint) {
+    if (!std::isfinite(corner.x) || !std::isfinite(corner.y)) {
+      throw nav2_core::PlannerException("Invalid footprint vertex");
+    }
+    terrain_half_length_ = std::max(terrain_half_length_, std::abs(corner.x));
+    terrain_half_width_ = std::max(terrain_half_width_, std::abs(corner.y));
+  }
+  flat_clearance_radius_ = parameter(
+    node, name_, "flat_clearance_radius", std::hypot(terrain_half_length_, terrain_half_width_));
   obstacle_weight_ = parameter(node, name_, "obstacle_weight", 1.0);
   min_terrain_alignment_cosine_ = parameter(
     node, name_, "min_terrain_alignment_cosine", 0.9659258263);
@@ -111,11 +122,11 @@ void TerrainMincoPlanner::configure(
   goal_cache_tolerance_ = parameter(node, name_, "goal_cache_tolerance", 0.05);
   curvature_max_ = parameter(node, name_, "curvature_max", 4.0);
   curvature_rate_max_ = parameter(node, name_, "curvature_rate_max", 8.0);
-  minco_obstacle_weight_ = parameter(node, name_, "minco_obstacle_weight", 1000.0);
-  minco_curvature_weight_ = parameter(node, name_, "minco_curvature_weight", 100.0);
+  minco_obstacle_weight_ = parameter(node, name_, "minco_obstacle_weight", 3000.0);
+  minco_curvature_weight_ = parameter(node, name_, "minco_curvature_weight", 300.0);
   minco_curvature_rate_weight_ = parameter(
-    node, name_, "minco_curvature_rate_weight", 100.0);
-  minco_alignment_weight_ = parameter(node, name_, "minco_alignment_weight", 2000.0);
+    node, name_, "minco_curvature_rate_weight", 500.0);
+  minco_alignment_weight_ = parameter(node, name_, "minco_alignment_weight", 1500.0);
   optimization_check_frequency_ = parameter(
     node, name_, "optimization_check_frequency", 1.0);
   costmap_stable_time_ = parameter(node, name_, "costmap_stable_time", 0.8);
@@ -130,7 +141,9 @@ void TerrainMincoPlanner::configure(
   if (occupied_cost_threshold_ <= 0 || occupied_cost_threshold_ > 255 ||
     seed_spacing_ <= 0.0 || output_spacing_ <= 0.0 || validation_spacing_ <= 0.0 ||
     curvature_max_ <= 0.0 || curvature_rate_max_ <= 0.0 ||
-    flat_clearance_radius_ <= 0.0 || terrain_half_length_ <= 0.0 ||
+    !(aligned_landing_radius_ >= 0 && aligned_landing_radius_ <= 10) ||
+    !std::isfinite(flat_clearance_radius_) || flat_clearance_radius_ <= 0.0 ||
+    terrain_half_length_ <= 0.0 ||
     terrain_half_width_ <= 0.0 ||
     optimization_check_frequency_ <= 0.0 || costmap_stable_time_ < 0.0 ||
     optimization_cooldown_ < 0.0 || minimum_length_improvement_ratio_ < 0.0 ||
@@ -141,18 +154,22 @@ void TerrainMincoPlanner::configure(
   }
 
   const auto qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
-  terrain_type_sub_ = node->create_subscription<nav_msgs::msg::OccupancyGrid>(
-    terrain_type_topic, qos,
-    [this](const nav_msgs::msg::OccupancyGrid::SharedPtr msg) {
+  topology_sub_ = node->create_subscription<Graph>(
+    "/terrain/topology", qos,
+    [this](Graph::ConstSharedPtr msg) {
       std::lock_guard<std::mutex> lock(terrain_mutex_);
-      terrain_type_ = msg;
+      topology_ = msg;
     });
-  terrain_direction_sub_ = node->create_subscription<nav_msgs::msg::OccupancyGrid>(
-    terrain_direction_topic, qos,
-    [this](const nav_msgs::msg::OccupancyGrid::SharedPtr msg) {
-      std::lock_guard<std::mutex> lock(terrain_mutex_);
-      terrain_direction_ = msg;
-    });
+  using Grid = nav_msgs::msg::OccupancyGrid;
+  auto subscribe_grid = [&](const std::string & topic, Grid::SharedPtr & layer) {
+      return node->create_subscription<Grid>(topic, qos, [this, &layer](Grid::SharedPtr msg) {
+          std::lock_guard<std::mutex> lock(terrain_mutex_);
+          layer = std::move(msg);
+        });
+    };
+  map_sub_ = subscribe_grid("/map", prior_);
+  terrain_type_sub_ = subscribe_grid(terrain_type_topic, terrain_type_);
+  terrain_direction_sub_ = subscribe_grid(terrain_direction_topic, terrain_direction_);
   plan_meta_pub_ = node->create_publisher<navigation::msg::PlanMeta>(
     "/terrain_minco/plan_meta", rclcpp::QoS(10).reliable());
 
@@ -163,8 +180,27 @@ void TerrainMincoPlanner::configure(
     terrain_direction_topic.c_str());
 }
 
+bool TerrainMincoPlanner::staticInputsReady() const
+{
+  std::lock_guard<std::mutex> lock(terrain_mutex_);
+  return topology_ && prior_ && terrain_type_ && terrain_direction_ &&
+         topology_->header == prior_->header && topology_->header == terrain_type_->header &&
+         topology_->header == terrain_direction_->header;
+}
+
+void TerrainMincoPlanner::configureStatic(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node)
+{
+  configure(node, "TerrainMinco", nullptr, nullptr);
+}
+
 void TerrainMincoPlanner::cleanup()
 {
+  map_sub_.reset();
+  topology_sub_.reset();
+  topology_.reset();
+  prior_.reset();
+  cached_topology_.reset();
+  map_cache_ = {};
   terrain_type_sub_.reset();
   terrain_direction_sub_.reset();
   plan_meta_pub_.reset();
@@ -191,19 +227,32 @@ void TerrainMincoPlanner::deactivate()
   }
 }
 
-TerrainMincoPlanner::PlanningSnapshot TerrainMincoPlanner::makeSnapshot() const
+TerrainMincoPlanner::PlanningSnapshot TerrainMincoPlanner::makeSnapshot()
 {
-  if (!costmap_) {
-    throw nav2_core::PlannerException("costmap is unavailable");
-  }
-
-  unsigned int width = 0;
-  unsigned int height = 0;
-  double resolution = 0.0;
-  double origin_x = 0.0;
-  double origin_y = 0.0;
-  std::vector<uint8_t> costs;
+  Graph::ConstSharedPtr topo;
+  nav_msgs::msg::OccupancyGrid::SharedPtr terrain_type, terrain_direction, prior;
   {
+    std::lock_guard<std::mutex> lock(terrain_mutex_);
+    terrain_type = terrain_type_;
+    terrain_direction = terrain_direction_;
+    topo = topology_;
+    prior = prior_;
+  }
+  auto matches = [&](const auto & grid) {
+      return grid && grid->header == topo->header && grid->info == topo->info &&
+             grid->data.size() == size_t(topo->info.width) * topo->info.height;
+    };
+  if (!topo || topo->header.frame_id != global_frame_ ||
+    !identityOrientation(topo->info.origin.orientation) || !matches(terrain_type) ||
+    !matches(terrain_direction) || !matches(prior))
+  {
+    throw nav2_core::PlannerException("waiting for matching /map and terrain topology");
+  }
+  unsigned int width = prior->info.width, height = prior->info.height;
+  double resolution = prior->info.resolution;
+  double origin_x = prior->info.origin.position.x, origin_y = prior->info.origin.position.y;
+  std::vector<uint8_t> costs;
+  if (costmap_) {
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*costmap_->getMutex());
     width = costmap_->getSizeInCellsX();
     height = costmap_->getSizeInCellsY();
@@ -214,45 +263,55 @@ TerrainMincoPlanner::PlanningSnapshot TerrainMincoPlanner::makeSnapshot() const
     costs.assign(source, source + static_cast<size_t>(width) * height);
   }
 
-  nav_msgs::msg::OccupancyGrid::SharedPtr terrain_type;
-  nav_msgs::msg::OccupancyGrid::SharedPtr terrain_direction;
-  {
-    std::lock_guard<std::mutex> lock(terrain_mutex_);
-    terrain_type = terrain_type_;
-    terrain_direction = terrain_direction_;
-  }
-
   terrain_core::GridGeometry geometry(
     static_cast<int>(width), static_cast<int>(height), resolution,
     Eigen::Vector2d(origin_x, origin_y));
-  const std::vector<uint8_t> composite_costs = costs;
+  // A stationary robot may receive repeated requests on identical data. Compare
+  // all source layers, rolling origin and current cost bytes before reusing any mask.
+  const auto & last = map_cache_.snapshot;
+  if (last.cost && last.terrain.topology->graph == topo && map_cache_.prior == prior &&
+    map_cache_.type == terrain_type && map_cache_.direction == terrain_direction &&
+    last.cost->geometry.same_geometry(geometry) && map_cache_.input_costs == costs)
+  {
+    return last;
+  }
+  MapCache next{prior, terrain_type, terrain_direction, costs, {}};
+  if (!costmap_) {costs.resize(prior->data.size());}
+  std::shared_ptr<terrain_core::TopologyRules> rules;
+  try {
+    rules = std::make_shared<terrain_core::TopologyRules>(topo, geometry);
+  } catch (const std::invalid_argument & e) {
+    throw nav2_core::PlannerException(e.what());
+  }
   std::vector<Eigen::Vector2d> directions(costs.size(), Eigen::Vector2d::Zero());
   std::vector<uint8_t> terrain_labels(costs.size(), 0);
-
+  // All three prior layers share the validated topology geometry.
+  const terrain_core::GridGeometry source(topo->info);
   for (unsigned int y = 0; y < height; ++y) {
     for (unsigned int x = 0; x < width; ++x) {
       const size_t index = static_cast<size_t>(y) * width + x;
+      const auto cell = source.containing_cell(geometry.cell_center(Eigen::Vector2i(x, y)));
+      if (!cell || (!rules->region[index] && !rules->passage[index])) {
+        costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
+        continue;
+      }
+      const size_t j = static_cast<size_t>(cell->y()) * topo->info.width + cell->x();
+      const int raw_label = terrain_type->data[j];
+      if (prior->data[j] != 0 || raw_label < 0) {
+        costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
+        continue;
+      }
       if (costs[index] == nav2_costmap_2d::NO_INFORMATION) {
         costs[index] = static_cast<uint8_t>(std::clamp(unknown_traversal_cost_, 0, 252));
       } else if (costs[index] != nav2_costmap_2d::LETHAL_OBSTACLE) {
-        // InflationLayer costs remain a soft A* preference.  They are capped below
-        // the hard threshold because footprint clearance is rebuilt exactly once
-        // from true lethal cells below (no double inflation).
         costs[index] = std::min<uint8_t>(costs[index], 252);
       }
-      if (!terrain_type) {
-        continue;
-      }
-      const Eigen::Vector2d point = geometry.cell_center(
-        Eigen::Vector2i(static_cast<int>(x), static_cast<int>(y)));
-      const auto raw_label = sampleGrid(*terrain_type, point);
-      if (!raw_label || *raw_label < 0) {
-        continue;
-      }
-      // This project exposes only four terrain classes. Do not reinterpret
-      // labels from the upstream sentry project; unknown classes are blocked.
-      const int label = *raw_label <= 3 ? static_cast<int>(*raw_label) :
+      const int label = raw_label <= 3 ? raw_label :
         static_cast<int>(terrain_core::TerrainType::OBSTACLE);
+      const auto id = rules->passage[index];
+      if ((id && topo->passages[id - 1].type != label) || (!id && label >= 2)) {
+        throw nav2_core::PlannerException("inconsistent terrain type and passage id");
+      }
       terrain_labels[index] = static_cast<uint8_t>(label);
       if (label == static_cast<int>(terrain_core::TerrainType::OBSTACLE)) {
         costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
@@ -261,106 +320,80 @@ TerrainMincoPlanner::PlanningSnapshot TerrainMincoPlanner::makeSnapshot() const
       if (label < static_cast<int>(terrain_core::TerrainType::SLOPE)) {
         continue;
       }
-      const auto encoded_direction = terrain_direction ?
-        sampleGrid(*terrain_direction, point) : std::nullopt;
-      if (!encoded_direction || *encoded_direction < 0 || *encoded_direction > 100) {
+      const int encoded_direction = terrain_direction->data[j];
+      if (encoded_direction < 0 || encoded_direction > 100) {
         // A directional terrain without a direction is unsafe, so make it impassable.
         costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
         continue;
       }
       const double angle = 2.0 * std::numbers::pi *
-        static_cast<double>(*encoded_direction) / 100.0;
+        static_cast<double>(encoded_direction) / 100.0;
       directions[index] = Eigen::Vector2d(std::cos(angle), std::sin(angle));
     }
   }
 
-  // Build the one hard collision oracle used by A*, LOS, cache validation and
-  // MINCO. Flat cells use the circumscribed circle (yaw-independent). Directional
-  // terrain uses the 0.8 m square aligned with its terrain axis, so a 1.0 m stair
-  // is not incorrectly rejected by the 1.131 m circle diameter.
-  const int radius_cells = static_cast<int>(std::ceil(
-    std::max(flat_clearance_radius_, std::hypot(terrain_half_length_, terrain_half_width_)) /
-    resolution));
-  cv::Mat free_mask(static_cast<int>(height), static_cast<int>(width), CV_8UC1, cv::Scalar(255));
-  bool have_lethal_cell = false;
-  size_t lethal_source_count = 0;
-  for (unsigned int y = 0; y < height; ++y) {
-    for (unsigned int x = 0; x < width; ++x) {
-      const size_t index = static_cast<size_t>(y) * width + x;
-      if (composite_costs[index] == nav2_costmap_2d::LETHAL_OBSTACLE ||
-        terrain_labels[index] == static_cast<uint8_t>(terrain_core::TerrainType::OBSTACLE) ||
-        costs[index] == nav2_costmap_2d::LETHAL_OBSTACLE)
-      {
-        costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
-        free_mask.at<uint8_t>(static_cast<int>(y), static_cast<int>(x)) = 0;
-        have_lethal_cell = true;
-        ++lethal_source_count;
-      }
-    }
-  }
-
-  // Exact Euclidean distance transform is O(width*height), unlike expanding
-  // every lethal cell over the footprint neighborhood. This runs on every 5 Hz
-  // cache check, so the distinction is material on a map with long static walls.
-  cv::Mat distance_cells;
-  if (have_lethal_cell) {
+  // The grid is a search filter. Check the physical footprint again on output.
+  // Terrain obstacles and unknown prior cells have already been marked lethal.
+  // Freeze the mask before applying the footprint to avoid double inflation.
+  const cv::Mat1b raw_costs(height, width, costs.data());
+  const cv::Mat1b free_mask = raw_costs != nav2_costmap_2d::LETHAL_OBSTACLE;
+  const size_t lethal_source_count = costs.size() - cv::countNonZero(free_mask);
+  cv::Mat1f distance_cells;
+  if (lethal_source_count) {
     cv::distanceTransform(free_mask, distance_cells, cv::DIST_L2, cv::DIST_MASK_PRECISE);
-  } else {
-    distance_cells = cv::Mat(
-      static_cast<int>(height), static_cast<int>(width), CV_32FC1,
-      cv::Scalar(std::numeric_limits<float>::infinity()));
   }
+
+  // Keep the rectangle aligned through the narrow landings, including the
+  // flat cells where the back of the footprint is still over a passage.
+  const double landing = aligned_landing_radius_;
+  std::vector<Eigen::Vector2d> landing_axes;
+  if (landing > 0) {landing_axes = directions;}
+  const auto & footprint_axes = landing > 0 ? landing_axes : directions;
+  const int landing_cells = std::ceil(landing / resolution);
+  for (const auto & b : topo->passages) {
+    Eigen::Vector2d lo(b.lower_x, b.lower_y), hi(b.upper_x, b.upper_y);
+    Eigen::Vector2d u = (hi - lo).normalized();
+    for (auto gate : {lo, hi}) {
+      auto c = geometry.containing_cell(gate);
+      if (!c) {continue;}
+      for (int y = -landing_cells; y <= landing_cells; ++y) {
+        for (int x = -landing_cells; x <= landing_cells; ++x) {
+          Eigen::Vector2i q = *c + Eigen::Vector2i(x, y);
+          if (!geometry.contains_cell(q)) {continue;}
+          auto i = rules->index(q);
+          if (landing > 0 && rules->region[i] == (gate == lo ? b.lower_region : b.upper_region) &&
+            (geometry.cell_center(q) - gate).norm() <= landing && footprint_axes[i].norm() < .1)
+          {
+            landing_axes[i] = u;
+          }
+        }
+      }
+    }
+  }
+  const FootprintCollision footprint(
+    free_mask, geometry.origin(), resolution, terrain_half_length_, terrain_half_width_);
   for (unsigned int y = 0; y < height; ++y) {
     for (unsigned int x = 0; x < width; ++x) {
       const size_t index = static_cast<size_t>(y) * width + x;
-      if (terrain_labels[index] < static_cast<uint8_t>(terrain_core::TerrainType::SLOPE) &&
-        static_cast<double>(distance_cells.at<float>(static_cast<int>(y), static_cast<int>(x))) *
-        resolution <= flat_clearance_radius_)
+      const auto & axis = footprint_axes[index];
+      if (axis.squaredNorm() <= .01) {
+        if (lethal_source_count && distance_cells(y, x) * resolution <= flat_clearance_radius_) {
+          costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
+        }
+      } else if (!footprint.clear(
+          geometry.cell_center(Eigen::Vector2i(x, y)), std::atan2(axis.y(), axis.x())))
       {
         costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
       }
     }
   }
 
-  // Directional terrain occupies only a small fraction of the map. Check its
-  // aligned square footprint target-by-target instead of applying the flat
-  // circumscribed circle, which would reject a valid 1.0 m stair passage.
-  for (unsigned int y = 0; y < height; ++y) {
-    for (unsigned int x = 0; x < width; ++x) {
-      const size_t index = static_cast<size_t>(y) * width + x;
-      if (terrain_labels[index] < static_cast<uint8_t>(terrain_core::TerrainType::SLOPE) ||
-        directions[index].norm() <= 0.1)
-      {
-        continue;
-      }
-      const Eigen::Vector2i cell(static_cast<int>(x), static_cast<int>(y));
-      const Eigen::Vector2d center = geometry.cell_center(cell);
-      for (int dy = -radius_cells; dy <= radius_cells; ++dy) {
-        bool blocked = false;
-        for (int dx = -radius_cells; dx <= radius_cells; ++dx) {
-          const Eigen::Vector2i obstacle = cell + Eigen::Vector2i(dx, dy);
-          if (!geometry.contains_cell(obstacle) ||
-            free_mask.at<uint8_t>(obstacle.y(), obstacle.x()) != 0)
-          {
-            continue;
-          }
-          if (footprintBlocksObstacle(
-              center - geometry.cell_center(obstacle), terrain_labels[index], directions[index],
-              flat_clearance_radius_, terrain_half_length_, terrain_half_width_))
-          {
-            blocked = true;
-            break;
-          }
-        }
-        if (blocked) {
-          costs[index] = nav2_costmap_2d::LETHAL_OBSTACLE;
-          break;
-        }
-      }
-    }
+  auto & snapshot = next.snapshot;
+  snapshot.free_mask = free_mask;
+  if (!landing_axes.empty()) {
+    snapshot.landing_axes = std::make_shared<std::vector<Eigen::Vector2d>>(std::move(landing_axes));
   }
-
-  PlanningSnapshot snapshot;
+  snapshot.terrain.topology = rules;
   snapshot.cost = std::make_shared<terrain_core::CostMap>(geometry, std::move(costs));
   snapshot.direction = std::make_shared<terrain_core::DirectionMap>(
     geometry, std::move(directions), std::move(terrain_labels));
@@ -377,54 +410,65 @@ TerrainMincoPlanner::PlanningSnapshot TerrainMincoPlanner::makeSnapshot() const
     snapshot.terrain.selected_modes[label - 2].down = mode;
     snapshot.terrain.rules[label] = {true, true};
   }
-  return snapshot;
+  map_cache_ = std::move(next);
+  return map_cache_.snapshot;
 }
 
 bool TerrainMincoPlanner::lineOfSight(
   const Eigen::Vector2d & from, const Eigen::Vector2d & to,
   const PlanningSnapshot & snapshot) const
 {
-  const auto from_cell = snapshot.cost->geometry.containing_cell(from);
-  const auto to_cell = snapshot.cost->geometry.containing_cell(to);
-  if (!from_cell || !to_cell) {
-    return false;
-  }
-  const double length = (to - from).norm();
-  const int samples = std::max(1, static_cast<int>(std::ceil(
-    length / (0.5 * snapshot.cost->geometry.resolution()))));
-  for (int i = 0; i <= samples; ++i) {
-    const Eigen::Vector2d point = from +
-      (static_cast<double>(i) / samples) * (to - from);
-    const auto cost = snapshot.cost->sample_map(point);
-    if (!cost || cost->value >= occupied_cost_threshold_) {
+  return snapshot.terrain.topology->segment(
+    *snapshot.cost, from, to,
+    occupied_cost_threshold_, min_terrain_alignment_cosine_);
+}
+
+bool TerrainMincoPlanner::pathClear(
+  const nav_msgs::msg::Path & path, double start_yaw, const PlanningSnapshot & snapshot) const
+{
+  if (path.poses.empty()) {return false;}
+  const auto & topo = *snapshot.terrain.topology;
+  const auto & geo = topo.geometry;
+  const FootprintCollision footprint(
+    snapshot.free_mask, geo.origin(), geo.resolution(), terrain_half_length_, terrain_half_width_);
+  const auto & first = path.poses.front().pose.position;
+  Eigen::Vector2d previous(first.x, first.y);
+  double yaw = start_yaw;
+  for (const auto & pose : path.poses) {
+    const Eigen::Vector2d point(pose.pose.position.x, pose.pose.position.y);
+    const auto cell = geo.containing_cell(point);
+    if (!cell || !lineOfSight(previous, point, snapshot)) {return false;}
+    double next = poseYaw(pose.pose.orientation);
+    const auto index = topo.index(*cell);
+    if (snapshot.landing_axes && (*snapshot.landing_axes)[index].squaredNorm() > .01) {
+      const auto & axis = (*snapshot.landing_axes)[index];
+      // The static demo permits lateral motion with a fixed body axis.
+      // With alignment off, check the published headings even on passages.
+      const double period = std::abs(terrain_half_width_ - terrain_half_length_) < 1e-9 ?
+        std::numbers::pi / 2. : std::numbers::pi;
+      next = yaw + std::remainder(std::atan2(axis.y(), axis.x()) - yaw, period);
+    }
+    if (!footprint.sweep(previous, yaw, point, next)) {
+      if (const auto node = node_.lock()) {
+        RCLCPP_WARN(node->get_logger(), "Footprint blocked near (%.3f, %.3f), yaw %.3f -> %.3f",
+          point.x(), point.y(), yaw, next);
+      }
       return false;
     }
+    previous = point;
+    yaw = next;
   }
-  Eigen::Vector2i current = *from_cell;
-  for (const auto & crossing : terrain_core::trace_grid_crossings(
-      snapshot.cost->geometry, from, to))
-  {
-    if (!terrain_core::grid_cell_traversable(
-        *snapshot.cost, crossing.to, occupied_cost_threshold_) ||
-      !terrain_core::grid_edge_avoids_corner_cutting(
-        *snapshot.cost, crossing.from, crossing.to, occupied_cost_threshold_) ||
-      !terrain_core::directed_terrain_edge_allowed(
-        *snapshot.direction, snapshot.terrain, crossing.from, crossing.to,
-        min_terrain_alignment_cosine_))
-    {
-      return false;
-    }
-    current = crossing.to;
-  }
-  return terrain_core::same_cell(current, *to_cell);
+  return footprint.sweep(previous, yaw, previous, poseYaw(path.poses.back().pose.orientation));
 }
 
 bool TerrainMincoPlanner::cachedPathSafe(
   const Eigen::Vector2d & start, const Eigen::Vector2d & goal,
   const PlanningSnapshot & snapshot, size_t & nearest_index,
-  std::string & invalid_reason) const
+  size_t & join_index, std::string & invalid_reason) const
 {
-  if (!have_cached_path_ || cached_path_.poses.size() < 2) {
+  if (snapshot.terrain.topology->graph != cached_topology_ || !have_cached_path_ ||
+    cached_path_.poses.size() < 2)
+  {
     invalid_reason = "no_cached_path";
     return false;
   }
@@ -445,26 +489,30 @@ bool TerrainMincoPlanner::cachedPathSafe(
     invalid_reason = "robot_deviated";
     return false;
   }
-  const size_t join = std::min(nearest_index + 1, cached_path_.poses.size() - 1);
-  const Eigen::Vector2d join_point(
-    cached_path_.poses[join].pose.position.x,
-    cached_path_.poses[join].pose.position.y);
-  if (!lineOfSight(start, join_point, snapshot)) {
-    invalid_reason = "cache_join_blocked";
-    return false;
-  }
-  for (size_t i = join; i + 1 < cached_path_.poses.size(); ++i) {
-    const Eigen::Vector2d a(
-      cached_path_.poses[i].pose.position.x, cached_path_.poses[i].pose.position.y);
-    const Eigen::Vector2d b(
-      cached_path_.poses[i + 1].pose.position.x,
-      cached_path_.poses[i + 1].pose.position.y);
-    if (!lineOfSight(a, b, snapshot)) {
-      invalid_reason = "obstacle_entered_corridor";
-      return false;
+  const auto & topo = *snapshot.terrain.topology;
+  const auto start_cell = topo.geometry.containing_cell(start);
+  if (!start_cell) {return false;}
+  const auto passage = topo.passage[topo.index(*start_cell)];
+  // A one-cell rejoin can exceed the passage angle after small lateral drift.
+  // Look ahead only within this same passage. The entire join is checked.
+  const double sine = std::sqrt(std::max(0., 1. - std::pow(min_terrain_alignment_cosine_, 2)));
+  const double lookahead = std::sqrt(nearest_sq) / std::max(.01, sine) + 2. * output_spacing_;
+  const size_t first = std::min(nearest_index + 1, cached_path_.poses.size() - 1);
+  for (size_t j = first; j < cached_path_.poses.size(); ++j) {
+    const auto & p = cached_path_.poses[j].pose.position;
+    const Eigen::Vector2d join(p.x, p.y);
+    if (j > first) {
+      const auto c = topo.geometry.containing_cell(join);
+      if (!passage || !c || topo.passage[topo.index(*c)] != passage ||
+        cached_path_s_[j] - cached_path_s_[first] > lookahead) {break;}
+    }
+    if (lineOfSight(start, join, snapshot)) {
+      join_index = j;
+      return true;
     }
   }
-  return true;
+  invalid_reason = "cache_join_blocked";
+  return false;
 }
 
 std::vector<Eigen::Vector2d> TerrainMincoPlanner::simplifyRoute(
@@ -483,7 +531,16 @@ std::vector<Eigen::Vector2d> TerrainMincoPlanner::simplifyRoute(
   std::vector<Eigen::Vector2d> anchors{raw.front()};
   size_t current = 0;
   while (current + 1 < raw.size()) {
-    size_t next = raw.size() - 1;
+    size_t next = current + 1;
+    // Each non-neighbour jump is a validated gate-to-gate traversal.
+    // Shortcuts must not remove either end of that edge.
+    if ((route.raw_path[next] - route.raw_path[current]).squaredNorm() <= 2) {
+      while (next + 1 < raw.size() &&
+        (route.raw_path[next + 1] - route.raw_path[next]).squaredNorm() <= 2)
+      {
+        ++next;
+      }
+    }
     while (next > current + 1 && !lineOfSight(raw[current], raw[next], snapshot)) {
       --next;
     }
@@ -496,7 +553,8 @@ std::vector<Eigen::Vector2d> TerrainMincoPlanner::simplifyRoute(
     const double distance = (anchors[i + 1] - anchors[i]).norm();
     const int pieces = std::max(1, static_cast<int>(std::ceil(distance / seed_spacing_)));
     for (int k = 1; k <= pieces; ++k) {
-      seeded.push_back(anchors[i] +
+      seeded.push_back(
+        anchors[i] +
         (static_cast<double>(k) / pieces) * (anchors[i + 1] - anchors[i]));
     }
   }
@@ -545,8 +603,10 @@ bool TerrainMincoPlanner::validateTrajectory(
     reason = "empty or non-finite trajectory";
     return false;
   }
-  const int intervals = std::max(1, static_cast<int>(std::ceil(
-    trajectory.total_arc_length() / validation_spacing_)));
+  const int intervals = std::max(
+    1, static_cast<int>(std::ceil(
+      trajectory.total_arc_length() / validation_spacing_)));
+  Eigen::Vector2d previous;
   for (int i = 0; i <= intervals; ++i) {
     const double s = trajectory.total_arc_length() * i / intervals;
     const auto sample = trajectory.eval_arc_length(s);
@@ -556,6 +616,12 @@ bool TerrainMincoPlanner::validateTrajectory(
       reason = "trajectory contains a non-finite sample";
       return false;
     }
+
+    if (i && !lineOfSight(previous, sample.p, snapshot)) {
+      reason = "trajectory leaves its corridor or violates a directed gate";
+      return false;
+    }
+    previous = sample.p;
     const auto cost = snapshot.cost->sample_map(sample.p);
     if (!cost || cost->value >= occupied_cost_threshold_) {
       reason = "trajectory intersects an occupied cell";
@@ -564,7 +630,10 @@ bool TerrainMincoPlanner::validateTrajectory(
     if (std::abs(sample.kappa) > curvature_max_ * 1.02 ||
       std::abs(sample.kappa_rate) > curvature_rate_max_ * 1.02)
     {
-      reason = "trajectory exceeds the configured geometric limits";
+      reason = "trajectory exceeds geometric limits at xy=(" +
+        std::to_string(sample.p.x()) + ", " + std::to_string(sample.p.y()) +
+        "), curvature=" + std::to_string(sample.kappa) +
+        ", curvature_rate=" + std::to_string(sample.kappa_rate);
       return false;
     }
     const auto cell = snapshot.direction->geometry.containing_cell(sample.p);
@@ -597,8 +666,9 @@ nav_msgs::msg::Path TerrainMincoPlanner::trajectoryToPath(
 {
   nav_msgs::msg::Path path;
   path.header = header;
-  const int intervals = std::max(1, static_cast<int>(std::ceil(
-    trajectory.total_arc_length() / output_spacing_)));
+  const int intervals = std::max(
+    1, static_cast<int>(std::ceil(
+      trajectory.total_arc_length() / output_spacing_)));
   path.poses.reserve(static_cast<size_t>(intervals) + 1);
   for (int i = 0; i <= intervals; ++i) {
     const auto sample = trajectory.eval_arc_length(
@@ -617,7 +687,7 @@ nav_msgs::msg::Path TerrainMincoPlanner::trajectoryToPath(
 }
 
 nav_msgs::msg::Path TerrainMincoPlanner::trimmedCachedPath(
-  const geometry_msgs::msg::PoseStamped & start, const size_t nearest_index) const
+  const geometry_msgs::msg::PoseStamped & start, const size_t next) const
 {
   nav_msgs::msg::Path result;
   result.header = cached_path_.header;
@@ -626,13 +696,19 @@ nav_msgs::msg::Path TerrainMincoPlanner::trimmedCachedPath(
   }
   geometry_msgs::msg::PoseStamped first = start;
   first.header = result.header;
-  const size_t next = std::min(nearest_index + 1, cached_path_.poses.size() - 1);
   const double dx = cached_path_.poses[next].pose.position.x - first.pose.position.x;
   const double dy = cached_path_.poses[next].pose.position.y - first.pose.position.y;
   if (std::hypot(dx, dy) > 1.0e-6) {
     first.pose.orientation = yawQuaternion(std::atan2(dy, dx));
   }
   result.poses.push_back(first);
+  const int steps = static_cast<int>(std::ceil(std::hypot(dx, dy) / output_spacing_ - 1e-6));
+  for (int k = 1; k < steps; ++k) {
+    auto pose = first;
+    pose.pose.position.x += dx * k / steps;
+    pose.pose.position.y += dy * k / steps;
+    result.poses.push_back(std::move(pose));
+  }
   for (size_t i = next; i < cached_path_.poses.size(); ++i) {
     auto pose = cached_path_.poses[i];
     pose.header = result.header;
@@ -643,7 +719,7 @@ nav_msgs::msg::Path TerrainMincoPlanner::trimmedCachedPath(
 
 void TerrainMincoPlanner::publishPlanMeta(
   const std_msgs::msg::Header & header, const bool replanned,
-  const float path_start_s, const std::string & reason)
+  const float path_start_s, const std::string & reason, uint8_t status)
 {
   if (!plan_meta_pub_) {
     return;
@@ -655,10 +731,30 @@ void TerrainMincoPlanner::publishPlanMeta(
   meta.replanned = replanned;
   meta.path_start_s = path_start_s;
   meta.reason = reason;
+  meta.status = status;
   plan_meta_pub_->publish(meta);
 }
 
 nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
+  const geometry_msgs::msg::PoseStamped & start,
+  const geometry_msgs::msg::PoseStamped & goal)
+{
+  try {
+    return plan(start, goal);
+  } catch (const std::exception & error) {
+    have_cached_path_ = false;
+    optimization_pending_ = false;
+    if (const auto node = node_.lock()) {
+      std_msgs::msg::Header header;
+      header.frame_id = global_frame_;
+      header.stamp = node->now();
+      publishPlanMeta(header, false, 0.F, error.what(), navigation::msg::PlanMeta::BLOCKED);
+    }
+    throw;
+  }
+}
+
+nav_msgs::msg::Path TerrainMincoPlanner::plan(
   const geometry_msgs::msg::PoseStamped & start,
   const geometry_msgs::msg::PoseStamped & goal)
 {
@@ -667,8 +763,8 @@ nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
   if (!node) {
     throw nav2_core::PlannerException("planner node expired");
   }
-  if (start.header.frame_id != costmap_ros_->getGlobalFrameID() ||
-    goal.header.frame_id != costmap_ros_->getGlobalFrameID())
+  if (start.header.frame_id != global_frame_ ||
+    goal.header.frame_id != global_frame_)
   {
     throw nav2_core::PlannerException("start and goal must be in the global costmap frame");
   }
@@ -676,57 +772,6 @@ nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
   const Eigen::Vector2d start_xy(start.pose.position.x, start.pose.position.y);
   const Eigen::Vector2d goal_xy(goal.pose.position.x, goal.pose.position.y);
   const PlanningSnapshot snapshot = makeSnapshot();
-
-  size_t nearest_index = 0;
-  std::string replan_reason;
-  const bool cache_safe = cachedPathSafe(
-    start_xy, goal_xy, snapshot, nearest_index, replan_reason);
-  const auto return_cached = [&](const std::string & reason) {
-    auto result = trimmedCachedPath(start, nearest_index);
-    const float path_start_s = nearest_index < cached_path_s_.size() ?
-      static_cast<float>(cached_path_s_[nearest_index]) : 0.0F;
-    publishPlanMeta(result.header, false, path_start_s, reason);
-    return result;
-  };
-
-  const auto steady_now = std::chrono::steady_clock::now();
-  if (have_lethal_source_count_ &&
-    snapshot.lethal_source_count < last_lethal_source_count_ && cache_safe &&
-    !optimization_pending_)
-  {
-    optimization_pending_ = true;
-    optimization_pending_since_ = steady_now;
-  }
-  last_lethal_source_count_ = snapshot.lethal_source_count;
-  have_lethal_source_count_ = true;
-
-  bool optional_optimization = false;
-  double cached_remaining_length = 0.0;
-  if (cache_safe) {
-    cached_remaining_length = nearest_index < cached_path_s_.size() && !cached_path_s_.empty() ?
-      cached_path_s_.back() - cached_path_s_[nearest_index] : 0.0;
-    const double check_period = 1.0 / optimization_check_frequency_;
-    const bool stable_long_enough = optimization_pending_ &&
-      steady_now - optimization_pending_since_ >=
-      std::chrono::duration<double>(costmap_stable_time_);
-    const bool check_due = last_optimization_attempt_.time_since_epoch().count() == 0 ||
-      steady_now - last_optimization_attempt_ >= std::chrono::duration<double>(check_period);
-    const bool cooldown_done = last_accepted_replan_.time_since_epoch().count() == 0 ||
-      steady_now - last_accepted_replan_ >=
-      std::chrono::duration<double>(optimization_cooldown_);
-    optional_optimization = stable_long_enough && check_due && cooldown_done &&
-      cached_remaining_length > output_spacing_;
-    if (!optional_optimization) {
-      RCLCPP_DEBUG(node->get_logger(), "%s reused its safe cached path", name_.c_str());
-      return return_cached("cache_trim");
-    }
-    last_optimization_attempt_ = steady_now;
-    replan_reason = "costmap_improved";
-  } else {
-    RCLCPP_INFO(
-      node->get_logger(), "%s cache invalid: %s; starting full replan",
-      name_.c_str(), replan_reason.c_str());
-  }
 
   const auto start_cell = snapshot.cost->geometry.containing_cell(start_xy);
   const auto goal_cell = snapshot.cost->geometry.containing_cell(goal_xy);
@@ -754,47 +799,111 @@ nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
     throw nav2_core::PlannerException(endpoint_error("goal", goal_xy, *goal_cell));
   }
 
-  // The upstream terrain A* deliberately rejects routes whose first/last cell
-  // is terrain body (its full executor locks replanning during a committed
-  // traversal). This planner has no execution state machine, so make only the
-  // endpoint cells flat for passage extraction. Adjacent edges, MINCO and the
-  // final validator still use the real direction field.
-  auto astar_direction = snapshot.direction;
-  if (snapshot.direction->is_terrain_body_cell(*start_cell) ||
-    snapshot.direction->is_terrain_body_cell(*goal_cell))
-  {
-    auto directions = snapshot.direction->data;
-    auto labels = snapshot.direction->terrain;
-    const auto flatten = [&](const Eigen::Vector2i & cell) {
-        const size_t index = static_cast<size_t>(cell.y()) *
-          static_cast<size_t>(snapshot.direction->geometry.width()) +
-          static_cast<size_t>(cell.x());
-        directions[index] = Eigen::Vector2d::Zero();
-        labels[index] = static_cast<uint8_t>(terrain_core::TerrainType::FLAT);
-      };
-    flatten(*start_cell);
-    flatten(*goal_cell);
-    astar_direction = std::make_shared<terrain_core::DirectionMap>(
-      snapshot.direction->geometry, std::move(directions), std::move(labels));
+  const double start_yaw = poseYaw(start.pose.orientation);
+  const auto & geo = snapshot.cost->geometry;
+  const FootprintCollision footprint(
+    snapshot.free_mask, geo.origin(), geo.resolution(), terrain_half_length_, terrain_half_width_);
+  if (!footprint.clear(start_xy, start_yaw)) {
+    throw nav2_core::PlannerException("start footprint overlaps an obstacle or map edge");
+  }
+  if (!footprint.clear(goal_xy, poseYaw(goal.pose.orientation))) {
+    throw nav2_core::PlannerException("goal footprint overlaps an obstacle or map edge");
   }
 
+  size_t nearest_index = 0, join_index = 0;
+  std::string replan_reason;
+  bool cache_safe = cachedPathSafe(
+    start_xy, goal_xy, snapshot, nearest_index, join_index, replan_reason);
+  nav_msgs::msg::Path trimmed;
+  if (cache_safe) {
+    trimmed = trimmedCachedPath(start, join_index);
+    trimmed.poses.back().pose.orientation = goal.pose.orientation;
+    if (!pathClear(trimmed, start_yaw, snapshot)) {
+      cache_safe = false;
+      replan_reason = "obstacle_entered_corridor";
+    }
+  }
+  // Costmap updates may arrive while A* or MINCO is running. A changed map
+  // must also accept the result, including a fallback after optional shortening.
+  const auto recheck = [&](const nav_msgs::msg::Path & path) {
+      if (!costmap_) {return;}
+      const auto latest = makeSnapshot();
+      if (latest.cost != snapshot.cost && !pathClear(path, start_yaw, latest)) {
+        throw nav2_core::PlannerException("path blocked by a costmap update during planning");
+      }
+    };
+  const auto return_cached = [&](const std::string & reason) {
+      auto result = std::move(trimmed);
+      const float path_start_s = nearest_index < cached_path_s_.size() ?
+        static_cast<float>(cached_path_s_[nearest_index]) : 0.0F;
+      publishPlanMeta(result.header, false, path_start_s, reason);
+      return result;
+    };
+
+  const auto steady_now = std::chrono::steady_clock::now();
+  if (have_lethal_source_count_ &&
+    snapshot.lethal_source_count < last_lethal_source_count_ && cache_safe &&
+    !optimization_pending_)
+  {
+    optimization_pending_ = true;
+    optimization_pending_since_ = steady_now;
+  }
+  last_lethal_source_count_ = snapshot.lethal_source_count;
+  have_lethal_source_count_ = true;
+
+  bool optional_optimization = false;
+  double cached_remaining_length = 0.0;
+  if (cache_safe) {
+    cached_remaining_length = nearest_index < cached_path_s_.size() && !cached_path_s_.empty() ?
+      cached_path_s_.back() - cached_path_s_[nearest_index] : 0.0;
+    const double check_period = 1.0 / optimization_check_frequency_;
+    const bool stable_long_enough = optimization_pending_ &&
+      steady_now - optimization_pending_since_ >=
+      std::chrono::duration<double>(costmap_stable_time_);
+    const bool check_due = last_optimization_attempt_.time_since_epoch().count() == 0 ||
+      steady_now - last_optimization_attempt_ >= std::chrono::duration<double>(check_period);
+    const bool cooldown_done = last_accepted_replan_.time_since_epoch().count() == 0 ||
+      steady_now - last_accepted_replan_ >=
+      std::chrono::duration<double>(optimization_cooldown_);
+    const auto & topo = *snapshot.terrain.topology;
+    optional_optimization = !topo.passage[topo.index(*start_cell)] &&
+      stable_long_enough && check_due && cooldown_done &&
+      cached_remaining_length > output_spacing_;
+    if (!optional_optimization) {
+      RCLCPP_DEBUG(node->get_logger(), "%s reused its safe cached path", name_.c_str());
+      return return_cached("cache_trim");
+    }
+    last_optimization_attempt_ = steady_now;
+    replan_reason = "costmap_improved";
+  } else {
+    if (have_cached_path_) {
+      std_msgs::msg::Header header;
+      header.stamp = node->now();
+      header.frame_id = global_frame_;
+      publishPlanMeta(header, false, 0.F, replan_reason, navigation::msg::PlanMeta::REPLANNING);
+    }
+    RCLCPP_INFO(
+      node->get_logger(), "%s cache invalid: %s; starting full replan",
+      name_.c_str(), replan_reason.c_str());
+  }
+
+  // Only optional shortening may fall back to the already validated path.
+  const auto keep_cached = [&](const char * reason) {
+      recheck(trimmed);
+      optimization_pending_ = false;
+      return return_cached(reason);
+    };
   const terrain_core::SpatialGridAstar astar({obstacle_weight_, max_astar_expansions_});
   const auto search = astar.search(
-    *snapshot.cost, *astar_direction, snapshot.terrain,
+    *snapshot.cost, *snapshot.direction, snapshot.terrain,
     *start_cell, *goal_cell, occupied_cost_threshold_, min_terrain_alignment_cosine_);
   if (!search.success) {
-    if (optional_optimization) {
-      optimization_pending_ = false;
-      return return_cached("optimization_no_path");
-    }
+    if (optional_optimization) {return keep_cached("optimization_no_path");}
     throw nav2_core::PlannerException("terrain A* failed: " + search.error);
   }
   const auto anchors = simplifyRoute(search.route, start_xy, goal_xy, snapshot);
   if (anchors.size() < 2) {
-    if (optional_optimization) {
-      optimization_pending_ = false;
-      return return_cached("optimization_invalid_seed");
-    }
+    if (optional_optimization) {return keep_cached("optimization_invalid_seed");}
     throw nav2_core::PlannerException("terrain A* produced an invalid seed");
   }
   double astar_length = 0.0;
@@ -804,20 +913,51 @@ nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
   if (optional_optimization &&
     astar_length >= cached_remaining_length * (1.0 - minimum_length_improvement_ratio_))
   {
-    optimization_pending_ = false;
     RCLCPP_DEBUG(
       node->get_logger(),
       "%s kept path_id=%lu: candidate A* %.2f m vs cached %.2f m",
       name_.c_str(), static_cast<unsigned long>(path_id_), astar_length,
       cached_remaining_length);
-    return return_cached("optimization_not_better");
+    return keep_cached("optimization_not_better");
   }
-  const auto boundaries = makeMincoSeed(anchors, *snapshot.direction);
+  auto boundaries = makeMincoSeed(anchors, *snapshot.direction);
+  const auto & topo = *snapshot.terrain.topology;
+  // Near a wall, a full in-place turn to the first A* edge can clip a corner.
+  // Start with a smaller clear turn and let MINCO bend the remaining approach.
+  if (!topo.passage[topo.index(*start_cell)]) {
+    auto & tangent = boundaries.front().tangent;
+    const double heading = std::atan2(tangent.y(), tangent.x());
+    double turn = std::remainder(heading - start_yaw, 2. * std::numbers::pi);
+    while (std::abs(turn) > 0. &&
+      !footprint.sweep(start_xy, start_yaw, start_xy, start_yaw + turn))
+    {
+      turn = std::abs(turn) < .001 ? 0. : .5 * turn;
+      tangent = {std::cos(start_yaw + turn), std::sin(start_yaw + turn)};
+    }
+  }
+  std::vector<bool> selected(topo.graph->passages.size() + 1, false);
+  selected[0] = true;
+  selected[topo.passage[topo.index(*start_cell)]] = true;
+  for (size_t i = 1; i < search.route.raw_path.size(); ++i) {
+    const auto & a = search.route.raw_path[i - 1];
+    const auto & b = search.route.raw_path[i];
+    if ((a - b).squaredNorm() <= 2) {continue;}
+    for (const auto & step : terrain_core::trace_grid_crossings(
+        topo.geometry, topo.geometry.cell_center(a), topo.geometry.cell_center(b)))
+    {
+      selected[topo.passage[topo.index(step.to)]] = true;
+    }
+    for (auto & knot:boundaries) {
+      auto c = snapshot.cost->geometry.containing_cell(knot.position);
+      if (c && (*c == a || *c == b || topo.passage[topo.index(*c)])) {knot.fixed = true;}
+    }
+  }
   std::vector<double> durations;
   durations.reserve(boundaries.size() - 1);
   for (size_t i = 0; i + 1 < boundaries.size(); ++i) {
-    durations.push_back(std::max(
-      (boundaries[i + 1].position - boundaries[i].position).norm(), 0.05));
+    durations.push_back(
+      std::max(
+        (boundaries[i + 1].position - boundaries[i].position).norm(), 0.05));
   }
 
   terrain_core::MincoOptimizer::Params minco;
@@ -830,8 +970,10 @@ nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
   minco.weights.traversal_velocity_window = 0.0;
   minco.weights.traversal_alignment = minco_alignment_weight_;
   minco.weights.prohibited_traversal = 1000.0;
-  minco.weights.runup_curvature = 200.0;
-  minco.geometry = {curvature_max_, curvature_rate_max_, 1.0e-6};
+  // Leave a margin below the hard rate limit at gate transitions. A
+  // large straight run-up penalty forces sharp turns on short landings.
+  minco.weights.runup_curvature = 5.0;
+  minco.geometry = {curvature_max_, .875 * curvature_rate_max_, 1.0e-6};
   // This is the smooth forward/backward transition band inside MINCO, not the
   // hard terrain alignment limit. A* and final validation enforce that limit.
   minco.directed_cosine_min = 0.1;
@@ -844,36 +986,57 @@ nav_msgs::msg::Path TerrainMincoPlanner::createPlan(
   minco.runup_saturation_length = 0.05;
   minco.runup_transition_distance = 0.1;
 
-  const terrain_core::MincoOptimizer optimizer(minco);
-  const auto optimized = optimizer.optimize(
-    boundaries, durations, *snapshot.cost, *snapshot.direction, snapshot.terrain);
-  if (!optimized.success) {
-    if (optional_optimization) {
-      optimization_pending_ = false;
-      return return_cached("optimization_minco_failed");
+  std::string validation_error;
+  terrain_core::MincoOptimizer::Result optimized;
+  std_msgs::msg::Header header;
+  header.frame_id = global_frame_;
+  nav_msgs::msg::Path path;
+  auto optimize = [&](const terrain_core::CostMap & cost) {
+      optimized = terrain_core::MincoOptimizer(minco).optimize(
+        boundaries, durations, cost, *snapshot.direction, snapshot.terrain);
+      if (!optimized.success ||
+        !validateTrajectory(optimized.trajectory, snapshot, validation_error)) {return false;}
+      header.stamp = node->now();
+      path = trajectoryToPath(optimized.trajectory, header, goal.pose.orientation);
+      if (pathClear(path, start_yaw, snapshot)) {return true;}
+      validation_error = "swept footprint or topology check failed";
+      return false;
+    };
+  bool valid = optimize(*snapshot.cost);
+  if (optimized.success && !valid &&
+    std::find(selected.begin() + 1, selected.end(), true) != selected.end())
+  {
+    // A tight turn at a gate can peak between MINCO samples. Retry once
+    // with finer sampling and more margin, keeping the same hard checks.
+    minco.samples_per_segment = 48;
+    minco.geometry = {.9 * curvature_max_, .75 * curvature_rate_max_, 1.0e-6};
+
+    // Keep the smoother from clipping an adjacent, unselected passage.
+    auto costs = snapshot.cost->data;
+    for (size_t i = 0; i < costs.size(); ++i) {
+      if (!selected[topo.passage[i]]) {costs[i] = nav2_costmap_2d::LETHAL_OBSTACLE;}
     }
+    const terrain_core::CostMap corridor(topo.geometry, std::move(costs));
+    valid = optimize(corridor);
+  }
+  if (!optimized.success) {
+    if (optional_optimization) {return keep_cached("optimization_minco_failed");}
     throw nav2_core::PlannerException("MINCO failed: " + optimized.error);
   }
-  std::string validation_error;
-  if (!validateTrajectory(optimized.trajectory, snapshot, validation_error)) {
-    if (optional_optimization) {
-      optimization_pending_ = false;
-      return return_cached("optimization_validation_failed");
-    }
+  if (!valid) {
+    if (optional_optimization) {return keep_cached("optimization_validation_failed");}
     throw nav2_core::PlannerException("MINCO validation failed: " + validation_error);
   }
   if (optional_optimization &&
     optimized.trajectory.total_arc_length() >=
     cached_remaining_length * (1.0 - minimum_length_improvement_ratio_))
   {
-    optimization_pending_ = false;
-    return return_cached("optimization_not_better");
+    return keep_cached("optimization_not_better");
   }
 
-  std_msgs::msg::Header header;
-  header.stamp = node->now();
-  header.frame_id = costmap_ros_->getGlobalFrameID();
-  cached_path_ = trajectoryToPath(optimized.trajectory, header, goal.pose.orientation);
+  recheck(path);
+  cached_topology_ = snapshot.terrain.topology->graph;
+  cached_path_ = std::move(path);
   cached_path_s_.assign(cached_path_.poses.size(), 0.0);
   for (size_t i = 1; i < cached_path_.poses.size(); ++i) {
     const auto & a = cached_path_.poses[i - 1].pose.position;

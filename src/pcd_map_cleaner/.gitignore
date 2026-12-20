@@ -1,0 +1,16 @@
+# Local cleaning runs, including validation logs and reports
+/results/
+
+# Generated files if a custom output directory is used inside the package
+*.pcd
+*.log
+alignment.yaml
+audit.json
+report.json
+resource.txt
+preview.png
+profiles.png
+
+rack_comparison.png
+rack_comparison.json
+__pycache__/

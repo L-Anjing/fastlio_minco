@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include "topology.hpp"
 #include <mutex>
 #include <string>
 #include <vector>
@@ -33,6 +34,8 @@ public:
     const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
     std::string name, std::shared_ptr<tf2_ros::Buffer> tf,
     std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros) override;
+  bool staticInputsReady() const;
+  void configureStatic(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node);
   void cleanup() override;
   void activate() override;
   void deactivate() override;
@@ -48,16 +51,31 @@ private:
     std::shared_ptr<terrain_core::DirectionMap> direction;
     terrain_core::TerrainTraversalConstraints terrain;
     size_t lethal_source_count{0};
+    cv::Mat1b free_mask;
+    std::shared_ptr<const std::vector<Eigen::Vector2d>> landing_axes;
   };
 
-  PlanningSnapshot makeSnapshot() const;
+  struct MapCache
+  {
+    nav_msgs::msg::OccupancyGrid::ConstSharedPtr prior, type, direction;
+    std::vector<uint8_t> input_costs;
+    PlanningSnapshot snapshot;
+  };
+  MapCache map_cache_;
+  PlanningSnapshot makeSnapshot();
+  nav_msgs::msg::Path plan(
+    const geometry_msgs::msg::PoseStamped & start,
+    const geometry_msgs::msg::PoseStamped & goal);
+  bool pathClear(
+    const nav_msgs::msg::Path & path, double start_yaw,
+    const PlanningSnapshot & snapshot) const;
   bool lineOfSight(
     const Eigen::Vector2d & from, const Eigen::Vector2d & to,
     const PlanningSnapshot & snapshot) const;
   bool cachedPathSafe(
     const Eigen::Vector2d & start, const Eigen::Vector2d & goal,
     const PlanningSnapshot & snapshot, size_t & nearest_index,
-    std::string & invalid_reason) const;
+    size_t & join_index, std::string & invalid_reason) const;
   std::vector<Eigen::Vector2d> simplifyRoute(
     const terrain_core::SpatialRoute & route,
     const Eigen::Vector2d & start, const Eigen::Vector2d & goal,
@@ -73,10 +91,11 @@ private:
     const std_msgs::msg::Header & header,
     const geometry_msgs::msg::Quaternion & goal_orientation) const;
   nav_msgs::msg::Path trimmedCachedPath(
-    const geometry_msgs::msg::PoseStamped & start, size_t nearest_index) const;
+    const geometry_msgs::msg::PoseStamped & start, size_t next) const;
   void publishPlanMeta(
     const std_msgs::msg::Header & header, bool replanned,
-    float path_start_s, const std::string & reason);
+    float path_start_s, const std::string & reason,
+    uint8_t status = navigation::msg::PlanMeta::VALID);
 
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   std::string name_;
@@ -90,11 +109,19 @@ private:
   nav_msgs::msg::OccupancyGrid::SharedPtr terrain_type_;
   nav_msgs::msg::OccupancyGrid::SharedPtr terrain_direction_;
 
+  std::string global_frame_{"map"};
+  using Graph = pcd_to_occupancy_map::msg::Topology;
+  rclcpp::Subscription<Graph>::SharedPtr topology_sub_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_sub_;
+  nav_msgs::msg::OccupancyGrid::SharedPtr prior_;
+  Graph::ConstSharedPtr topology_, cached_topology_;
+
   int occupied_cost_threshold_{253};
   int unknown_traversal_cost_{50};
   int max_astar_expansions_{1000000};
   int minco_max_iterations_{400};
-  double flat_clearance_radius_{0.5656854249};
+  double aligned_landing_radius_{0.};
+  double flat_clearance_radius_{0.35};
   double terrain_half_length_{0.4};
   double terrain_half_width_{0.4};
   double obstacle_weight_{1.0};
@@ -106,10 +133,10 @@ private:
   double goal_cache_tolerance_{0.05};
   double curvature_max_{4.0};
   double curvature_rate_max_{8.0};
-  double minco_obstacle_weight_{1000.0};
-  double minco_curvature_weight_{100.0};
-  double minco_curvature_rate_weight_{100.0};
-  double minco_alignment_weight_{2000.0};
+  double minco_obstacle_weight_{3000.0};
+  double minco_curvature_weight_{300.0};
+  double minco_curvature_rate_weight_{500.0};
+  double minco_alignment_weight_{1500.0};
   double optimization_check_frequency_{1.0};
   double costmap_stable_time_{0.8};
   double optimization_cooldown_{1.5};

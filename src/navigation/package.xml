@@ -23,6 +23,7 @@
   <depend>nav2_costmap_2d</depend>
   <depend>nav2_util</depend>
   <depend>nav_msgs</depend>
+  <depend>pcd_to_occupancy_map</depend>
   <depend>opencv</depend>
   <depend>pluginlib</depend>
   <depend>rclcpp</depend>
@@ -30,6 +31,17 @@
   <depend>std_msgs</depend>
   <depend>tf2_ros</depend>
   <exec_depend>rosidl_default_runtime</exec_depend>
+  <exec_depend>nav2_common</exec_depend>
+  <exec_depend>nav2_planner</exec_depend>
+  <exec_depend>nav2_bt_navigator</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>nav2_rviz_plugins</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>

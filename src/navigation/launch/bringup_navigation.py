@@ -99,6 +99,12 @@ def generate_launch_description():
         description='Seconds to wait before starting RViz (Nav2 nodes are ready in <1 s; '
                     'the wait covers ICP relocalization publishing map->base_link)')
 
+    # Keep the local Nav2 plugin loaded until RViz has destroyed its ROS callbacks.
+    rviz_env = {}
+    if os.environ.get('FASTLIO_NAV2_RVIZ_LIBRARY'):
+        rviz_env['LD_PRELOAD'] = ' '.join(filter(None, [
+            os.environ['FASTLIO_NAV2_RVIZ_LIBRARY'], os.environ.get('LD_PRELOAD')]))
+
     # Specify the actions
     bringup_cmd_group = GroupAction([
         PushRosNamespace(
@@ -128,11 +134,16 @@ def generate_launch_description():
         TimerAction(
             period=LaunchConfiguration('nav_rviz_delay'),
             actions=[
-                # 直接起 rviz2 加载 nav2.rviz（与 fast_lio 的写法一致）
+                Node(
+                    package='navigation',
+                    executable='footprint_marker.py',
+                    parameters=[{'use_sim_time': use_sim_time}],
+                    condition=IfCondition(use_nav_rviz)),
                 Node(
                     package='rviz2',
                     executable='rviz2',
                     name='rviz2',
+                    additional_env=rviz_env,
                     output='screen',
                     arguments=['-d', os.path.join(bringup_dir, 'rviz', 'nav2.rviz')],
                     parameters=[{'use_sim_time': use_sim_time}],

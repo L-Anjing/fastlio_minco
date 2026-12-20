@@ -103,6 +103,10 @@ std::vector<GridCrossing> trace_grid_crossings(
     t_max_y = std::max(t_max_y, 0.0);
 
     while (!same_cell(cell, target)) {
+        // A corner at the endpoint can tie both axes even when only one
+        // still needs to advance into the target cell.
+        if (cell.x() == target.x()) t_max_x = infinity;
+        if (cell.y() == target.y()) t_max_y = infinity;
         const Eigen::Vector2i previous = cell;
         double fraction = 0.0;
         if (std::abs(t_max_x - t_max_y) <= 1e-12) {

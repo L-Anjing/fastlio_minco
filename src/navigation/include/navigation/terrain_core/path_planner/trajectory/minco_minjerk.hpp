@@ -14,6 +14,7 @@ struct GeometricBoundary {
     Eigen::Vector2d position = Eigen::Vector2d::Zero();
     Eigen::Vector2d tangent = Eigen::Vector2d::UnitX();
     double curvature = 0.0;
+    bool fixed = false;  // Preserve passage anchors during waypoint optimization.
 };
 
 // 五次 MINCO 的系数消元与梯度回传。内部节点保持速度至四阶导连续。

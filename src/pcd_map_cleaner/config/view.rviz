@@ -1,0 +1,95 @@
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+Visualization Manager:
+  Global Options:
+    Fixed Frame: map
+  Displays:
+  - Class: rviz_default_plugins/PointCloud2
+    Name: original
+    Enabled: false
+    Topic:
+      Value: /cleaner/original
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      Depth: 1
+    Style: Points
+    Size (Pixels): 2
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 152; 168; 185
+  - Class: rviz_default_plugins/PointCloud2
+    Name: scans_cleaned
+    Enabled: false
+    Topic:
+      Value: /cleaner/scans_cleaned
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      Depth: 1
+    Style: Points
+    Size (Pixels): 2
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 101; 214; 178
+  - Class: rviz_default_plugins/PointCloud2
+    Name: removed
+    Enabled: false
+    Topic:
+      Value: /cleaner/removed
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      Depth: 1
+    Style: Points
+    Size (Pixels): 2
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 255; 80; 63
+  - Class: rviz_default_plugins/PointCloud2
+    Name: prior_aligned
+    Enabled: false
+    Topic:
+      Value: /cleaner/prior_aligned
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      Depth: 1
+    Style: Points
+    Size (Pixels): 2
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 53; 172; 250
+  - Class: rviz_default_plugins/PointCloud2
+    Name: uncertain
+    Enabled: false
+    Topic:
+      Value: /cleaner/uncertain
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      Depth: 1
+    Style: Points
+    Size (Pixels): 2
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 252; 181; 54
+  - Class: rviz_default_plugins/PointCloud2
+    Name: comparison
+    Enabled: true
+    Topic:
+      Value: /cleaner/comparison
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      Depth: 1
+    Style: Points
+    Size (Pixels): 2
+    Position Transformer: XYZ
+    Color Transformer: RGB8
+    Color: 255; 255; 255
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 19
+      Pitch: 1.26
+      Yaw: 4.71
+      Focal Point:
+        X: 5
+        Y: -3
+        Z: 0
